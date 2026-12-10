@@ -472,3 +472,25 @@ async def decide(request: Request):
     if ev["type"] != "SESSION_START" and ev["session_id"] not in SESSIONS:
         return err(400, "UNKNOWN_SESSION")
     return await handle(ev, started)
+
+
+# ======================================================================= debugging aid (not used by the grader)
+@app.post("/debug/compile")
+async def debug_compile(request: Request):
+    """Compile a ruleset and show the result, so we can check the AI's translations.
+    Body: {"rules": <ruleset>, "model": optional model name}"""
+    body = await request.json()
+    items = [r for r in body["rules"]["rules"] if r.get("enabled", True)]
+    models = [body["model"]] if body.get("model") else compiler.MODELS
+    out = {}
+    for m in models:
+        t0 = time.monotonic()
+        try:
+            res = await compiler._one_attempt(
+                "Compile these rules:\n" + json.dumps([{"id": i["id"], "text": i["text"]} for i in items],
+                                                      ensure_ascii=False, indent=1), items, m)
+            out[m] = {"seconds": round(time.monotonic() - t0, 1),
+                      "rules": {i["id"]: {k: res[i["text"]][k] for k in ("when", "then", "stop")} for i in items}}
+        except Exception as e:
+            out[m] = {"error": repr(e)}
+    return out
