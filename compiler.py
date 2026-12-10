@@ -230,37 +230,64 @@ _cache = {}        # rule text -> compiled (without id/priority/enabled)
 _inflight = {}     # frozenset(texts) -> task
 
 
+HEDGE_AFTER = 2.5   # seconds before a second model is started in parallel
+
+
+async def _one_attempt(user, items, model):
+    raw = await call_llm(user, model)
+    data = extract_json(raw)
+    out_rules = data.get("rules") if isinstance(data, dict) else data
+    by_id = {r.get("id"): r for r in out_rules if isinstance(r, dict)}
+    result = {}
+    for it in items:
+        r = by_id.get(it["id"])
+        if r is None:
+            raise ValueError(f"missing rule {it['id']}")
+        result[it["text"]] = finish_rule(it, r)
+    return result
+
+
 async def _compile_texts(items):
-    """items: list of {id, text}. Returns dict text -> compiled rule body."""
+    """items: list of {id, text}. Returns dict text -> compiled rule body.
+    Starts the first model; if it fails, or is slow, the next model is started in parallel.
+    The first valid answer wins. Keeps retrying for COMPILE_GIVE_UP_AFTER seconds."""
     user = "Compile these rules:\n" + json.dumps(
         [{"id": i["id"], "text": i["text"]} for i in items], ensure_ascii=False, indent=1)
-    last_err = None
     loop = asyncio.get_running_loop()
-    give_up = loop.time() + COMPILE_GIVE_UP_AFTER
+    t0 = loop.time()
+    give_up = t0 + COMPILE_GIVE_UP_AFTER
     attempt = 0
-    while True:
+    running = set()
+    last_err = None
+
+    def launch():
+        nonlocal attempt
         model = MODELS[attempt % len(MODELS)]
         attempt += 1
-        try:
-            raw = await call_llm(user, model)
-            data = extract_json(raw)
-            out_rules = data.get("rules") if isinstance(data, dict) else data
-            by_id = {r.get("id"): r for r in out_rules if isinstance(r, dict)}
-            result = {}
-            for it in items:
-                r = by_id.get(it["id"])
-                if r is None:
-                    raise ValueError(f"missing rule {it['id']}")
-                finished = finish_rule(it, r)
-                result[it["text"]] = finished
-            return result
-        except Exception as e:  # retry on any failure (rate limit, bad JSON...)
-            last_err = e
-            print(f"[compile] attempt {attempt} with {model} failed: {e!r}", flush=True)
+        task = asyncio.ensure_future(_one_attempt(user, items, model))
+        task.model = model
+        running.add(task)
+
+    launch()
+    try:
+        while True:
+            done, _ = await asyncio.wait(running, timeout=HEDGE_AFTER, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                running.discard(task)
+                if task.exception() is None:
+                    print(f"[compile] {len(items)} rule(s) by {task.model} in {loop.time() - t0:.1f}s", flush=True)
+                    return task.result()
+                last_err = task.exception()
+                print(f"[compile] {task.model} failed: {last_err!r}", flush=True)
             if loop.time() > give_up:
                 raise RuntimeError(f"compile failed: {last_err!r}")
-            # cycle quickly through the fallback models, then back off a little
-            await asyncio.sleep(0.2 if attempt % len(MODELS) else min(4.0, 0.5 * attempt))
+            if done and not running and attempt % len(MODELS) == 0:
+                await asyncio.sleep(min(3.0, 0.3 * attempt))   # every model failed once: brief back-off
+            if len(running) < 2:
+                launch()
+    finally:
+        for task in running:
+            task.cancel()
 
 
 async def compile_ruleset(ruleset):

@@ -17,8 +17,8 @@ ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "action
 EVENT_TYPES = {"ANALYST_VERDICT", "BENEFICIARY_ADD", "BILL_PAY", "CARD_TXN", "DEVICE_CHANGE", "LOGIN",
                "MFS_CASHOUT", "PASSWORD_RESET", "REMITTANCE_IN", "RULES_UPDATE", "SALARY_CREDIT",
                "SESSION_END", "SESSION_START", "SIM_SWAP", "TRANSFER"}
-RULES_WAIT = 5.0      # max seconds an event waits for a ruleset that is still compiling
-REQUEST_WAIT = 7.6    # never answer later than this (grader limit is 8 s)
+RULES_WAIT = 7.0      # max seconds (from its arrival) an event waits for a ruleset that is still compiling
+REQUEST_WAIT = 7.7    # never answer later than this (grader limit is 8 s)
 
 
 def err(status, code):
@@ -247,6 +247,14 @@ def explanation(decision, reasons, matched, facts):
     return f"{decision} ({', '.join(reasons)})"
 
 
+async def wait_compile(task, deadline):
+    """Give the compiler as much of this request's own time as possible (the answer is ACK anyway)."""
+    try:
+        await asyncio.wait_for(asyncio.shield(task), max(0.05, deadline - time.monotonic()))
+    except Exception:
+        pass
+
+
 async def process(sess, ev, deadline):
     t = ev["type"]
     seq = ev["seq"]
@@ -260,11 +268,13 @@ async def process(sess, ev, deadline):
         sess.cfg = cfg
         sess.balances = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
         task = start_compile(sess, seq, cfg["rules"])
+        await wait_compile(task, deadline)
         sess.live = {"task": task, "fallback": {"default": cfg["rules"].get("default")
                                                 or {"decision": "APPROVE", "reason": "NONE"}, "rules": []}}
         body = dict(ACK)
     elif t == "RULES_UPDATE":
         task = start_compile(sess, seq, ev["rules"])
+        await wait_compile(task, deadline)
         sess.live = {"task": task, "fallback": sess.live}
         body = dict(ACK)
     elif t == "ANALYST_VERDICT":
