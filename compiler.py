@@ -17,7 +17,7 @@ from engine import FEATURES, sort_rules
 PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()
 API_KEY = os.environ.get("LLM_API_KEY", "")
 # Models are tried in this order; on an error (503 overloaded, 429 rate limit...) the next one is used.
-DEFAULT_MODELS = {"gemini": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+DEFAULT_MODELS = {"gemini": ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"],
                   "openai": ["gpt-4.1-mini"], "anthropic": ["claude-haiku-4-5"]}
 MODELS = [m.strip() for m in os.environ.get("LLM_MODELS", "").split(",") if m.strip()] \
     or list(DEFAULT_MODELS.get(PROVIDER, []))
@@ -97,6 +97,7 @@ HOW THE DESK SPEAKS (fixed conventions):
 - "it's a transfer to a payee they have never paid before" -> just {"fact":"counterparty.is_new","op":"eq","value":true}.
 - When the text names the kind of event ("it is a card payment", "an MFS cash-out"), use event.type with the code.
 - Outcome: decision words approve/hold/decline; reason "as an account takeover" ACCOUNT_TAKEOVER, "as mule activity" MULE_ACTIVITY, "as a social engineering scam" SOCIAL_ENGINEERING_SCAM, "as card testing" CARD_TESTING, "as a dormant reactivation" DORMANT_REACTIVATION, "with no fraud reason" NONE; "freeze the account" -> freeze true (else false); "don't check any further rules" -> stop true; "keep checking the rest" -> stop false.
+- A comparison's value is always a literal (number, string, boolean, null or list). If the text compares with something that is not a literal (for example "90 percent of the balance" or "more than the average"), and no single keyword below means exactly that, the leaf is undefined: use "undefined.<short_snake_name>".
 - If the text mentions something NOT defined below (a risk score, a feature over a window that does not exist, an unknown field) use the fact name "undefined.<short_snake_name>" and keep the comparison as said. Never substitute a similar keyword with a different window or a different key.
 - Pick features by EXACT meaning: what is counted, which event kinds, same account vs same customer vs same card vs same device vs same payee, the window in minutes, and whether the current event counts ("including this one" / "this one included" means INCL; "before this one", "earlier", "not counting this one" means excl).
 
@@ -124,7 +125,7 @@ Return only the JSON object."""
 
 
 # ------------------------------------------------------------------ LLM call
-async def call_llm(user_text, model, timeout=20.0):
+async def call_llm(user_text, model, timeout=30.0):
     MODEL = model
     if not API_KEY:
         raise RuntimeError("LLM_API_KEY is not set")
@@ -230,7 +231,7 @@ _cache = {}        # rule text -> compiled (without id/priority/enabled)
 _inflight = {}     # frozenset(texts) -> task
 
 
-HEDGE_AFTER = 2.5   # seconds before a second model is started in parallel
+HEDGE_AFTER = 5.0   # seconds before a second model is started in parallel
 
 
 async def _one_attempt(user, items, model):
@@ -290,23 +291,31 @@ async def _compile_texts(items):
             task.cancel()
 
 
+CHUNK = 2   # rules per AI request
+
+
+async def _compile_chunk(chunk):
+    key = frozenset(r["text"] for r in chunk)
+    task = _inflight.get(key)
+    if task is None:
+        task = asyncio.ensure_future(_compile_texts(chunk))
+        _inflight[key] = task
+        task.add_done_callback(lambda _t: _inflight.pop(key, None))
+    return await asyncio.shield(task)
+
+
 async def compile_ruleset(ruleset):
     """ruleset JSON from the grader -> {'version','default','rules':[compiled, sorted]}"""
     default = ruleset.get("default") or {"decision": "APPROVE", "reason": "NONE"}
     rules = [r for r in (ruleset.get("rules") or []) if r.get("enabled", True)]
     todo = [r for r in rules if r["text"] not in _cache]
     if todo:
-        key = frozenset(r["text"] for r in todo)
-        task = _inflight.get(key)
-        if task is None:
-            task = asyncio.ensure_future(_compile_texts(todo))
-            _inflight[key] = task
-        try:
-            res = await task
-        finally:
-            _inflight.pop(key, None)
-        for text, body in res.items():
-            _cache[text] = body
+        # small chunks compiled in parallel: much faster than one big request
+        chunks = [todo[i:i + CHUNK] for i in range(0, len(todo), CHUNK)]
+        results = await asyncio.gather(*(_compile_chunk(ch) for ch in chunks))
+        for res in results:
+            for text, body in res.items():
+                _cache[text] = body
     compiled = []
     for r in rules:
         body = dict(_cache[r["text"]])
