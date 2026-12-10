@@ -16,8 +16,14 @@ from engine import FEATURES, sort_rules
 
 PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()
 API_KEY = os.environ.get("LLM_API_KEY", "")
-DEFAULT_MODELS = {"gemini": "gemini-2.5-flash", "openai": "gpt-4.1-mini", "anthropic": "claude-haiku-4-5"}
-MODEL = os.environ.get("LLM_MODEL") or DEFAULT_MODELS.get(PROVIDER, "")
+# Models are tried in this order; on an error (503 overloaded, 429 rate limit...) the next one is used.
+DEFAULT_MODELS = {"gemini": ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+                  "openai": ["gpt-4.1-mini"], "anthropic": ["claude-haiku-4-5"]}
+MODELS = [m.strip() for m in os.environ.get("LLM_MODELS", "").split(",") if m.strip()] \
+    or list(DEFAULT_MODELS.get(PROVIDER, []))
+if os.environ.get("LLM_MODEL"):
+    MODELS = [os.environ["LLM_MODEL"]] + [m for m in MODELS if m != os.environ["LLM_MODEL"]]
+COMPILE_GIVE_UP_AFTER = 150.0   # seconds of retrying before a ruleset counts as failed
 
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
@@ -118,7 +124,8 @@ Return only the JSON object."""
 
 
 # ------------------------------------------------------------------ LLM call
-async def call_llm(user_text, timeout=25.0):
+async def call_llm(user_text, model, timeout=20.0):
+    MODEL = model
     if not API_KEY:
         raise RuntimeError("LLM_API_KEY is not set")
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -228,9 +235,14 @@ async def _compile_texts(items):
     user = "Compile these rules:\n" + json.dumps(
         [{"id": i["id"], "text": i["text"]} for i in items], ensure_ascii=False, indent=1)
     last_err = None
-    for attempt in range(4):
+    loop = asyncio.get_running_loop()
+    give_up = loop.time() + COMPILE_GIVE_UP_AFTER
+    attempt = 0
+    while True:
+        model = MODELS[attempt % len(MODELS)]
+        attempt += 1
         try:
-            raw = await call_llm(user)
+            raw = await call_llm(user, model)
             data = extract_json(raw)
             out_rules = data.get("rules") if isinstance(data, dict) else data
             by_id = {r.get("id"): r for r in out_rules if isinstance(r, dict)}
@@ -244,9 +256,11 @@ async def _compile_texts(items):
             return result
         except Exception as e:  # retry on any failure (rate limit, bad JSON...)
             last_err = e
-            print(f"[compile] attempt {attempt + 1} failed: {e!r}", flush=True)
-            await asyncio.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"compile failed: {last_err!r}")
+            print(f"[compile] attempt {attempt} with {model} failed: {e!r}", flush=True)
+            if loop.time() > give_up:
+                raise RuntimeError(f"compile failed: {last_err!r}")
+            # cycle quickly through the fallback models, then back off a little
+            await asyncio.sleep(0.2 if attempt % len(MODELS) else min(4.0, 0.5 * attempt))
 
 
 async def compile_ruleset(ruleset):
